@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.routers.task import invalidate_task_cache
 from app.config import (
     RATE_LIMIT_PROJECT_CREATE,
     RATE_LIMIT_PROJECT_DELETE,
@@ -99,6 +100,7 @@ async def create_project(
 
     # Invalidate cache
     await delete_cached_user_keys(current_user.id, f"cache:projects_list:{current_user.id}:")
+    await invalidate_task_cache(current_user.id)
 
     return db_project
 
@@ -178,14 +180,21 @@ async def update_project(
         logger.warning("PUT /%s - no fields to update", project_id)
         raise HTTPException(status_code=400, detail=NO_FIELDS_TO_UPDATE)
 
-    await project_crud.update_project(db, db_project=db_project, project_in=project_update)
-    await db.commit()
+    try:
+        await project_crud.update_project(db, db_project=db_project, project_in=project_update)
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(
+            status_code=400, detail="Project with this name already exists"
+        ) from exc
     await db.refresh(db_project)
 
     logger.info("PUT /%s - project updated", project_id)
 
     # Invalidate cache
     await delete_cached_user_keys(current_user.id, f"cache:projects_list:{current_user.id}:")
+    await invalidate_task_cache(current_user.id)
 
     return db_project
 
@@ -215,6 +224,7 @@ async def delete_project(
 
     # Invalidate cache
     await delete_cached_user_keys(current_user.id, f"cache:projects_list:{current_user.id}:")
+    await invalidate_task_cache(current_user.id)
 
     return {"message": "Project deleted successfully"}
 
@@ -234,5 +244,6 @@ async def reorder_projects(
 
     # Invalidate cache
     await delete_cached_user_keys(current_user.id, f"cache:projects_list:{current_user.id}:")
+    await invalidate_task_cache(current_user.id)
 
     return {"message": "Projects reordered successfully"}

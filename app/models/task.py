@@ -110,7 +110,9 @@ class SubTask(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("tbl_users.id"), nullable=False)
-    task_id: Mapped[int] = mapped_column(ForeignKey("tbl_tasks.id"), nullable=False)
+    task_id: Mapped[int] = mapped_column(
+        ForeignKey("tbl_tasks.id", ondelete="CASCADE"), nullable=False
+    )
     title: Mapped[str] = mapped_column(String, nullable=False)
     description: Mapped[str | None] = mapped_column(String, nullable=True)
     completed: Mapped[bool] = mapped_column(Boolean, default=False)
