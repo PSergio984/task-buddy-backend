@@ -28,13 +28,16 @@ from app.config import (
 _EMBEDDER: Optional[object] = None
 
 
+EMBEDDING_REQUEST_TIMEOUT_S = 45.0
+
+
 def _openai_client():
     """Lazily-built OpenAI client for embeddings (mirrors assistant.py)."""
     from openai import OpenAI
 
     if not OPENAI_API_KEY:
         raise RuntimeError("OPENAI_API_KEY is not configured")
-    return OpenAI(api_key=OPENAI_API_KEY)
+    return OpenAI(api_key=OPENAI_API_KEY, timeout=EMBEDDING_REQUEST_TIMEOUT_S)
 
 
 def _jina_client():
@@ -43,7 +46,11 @@ def _jina_client():
 
     if not JINA_API_KEY:
         raise RuntimeError("JINA_API_KEY is not configured")
-    return OpenAI(api_key=JINA_API_KEY, base_url="https://api.jina.ai/v1")
+    return OpenAI(
+        api_key=JINA_API_KEY,
+        base_url="https://api.jina.ai/v1",
+        timeout=EMBEDDING_REQUEST_TIMEOUT_S,
+    )
 
 
 def _embed_openai(texts: list[str]) -> np.ndarray:

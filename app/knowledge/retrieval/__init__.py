@@ -78,28 +78,42 @@ class UserKnowledgeIndex:
     async def ensure_index(self, db: AsyncSession, user_id: int) -> None:
         """Build/rebuild the user's index when the stored chunk set changed."""
         async with self._user_lock(user_id):
+            hash_result = await db.execute(
+                select(KnowledgeChunk.id, KnowledgeChunk.content_hash)
+                .where(KnowledgeChunk.user_id == user_id)
+                .order_by(KnowledgeChunk.id)
+            )
+            hash_rows = hash_result.all()
+
+            corpus_hash = chunk_hash("|".join(f"{r.id}:{r.content_hash}" for r in hash_rows))
+            entry = self._entry(user_id)
+            if entry["content_hash"] == corpus_hash:
+                return
+
+            if not hash_rows:
+                self._cache[user_id] = {
+                    "content_hash": corpus_hash,
+                    "bm25": InvertedIndex(user_id=user_id),
+                    "semantic": ChunkedSemanticSearch(),
+                }
+                return
+
             result = await db.execute(
                 select(
                     KnowledgeChunk.id,
                     KnowledgeChunk.content,
                     KnowledgeChunk.embedding,
-                    KnowledgeChunk.content_hash,
                 )
                 .where(KnowledgeChunk.user_id == user_id)
                 .order_by(KnowledgeChunk.id)
             )
             rows = result.all()
 
-            corpus_hash = chunk_hash("|".join(f"{r.id}:{r.content_hash}" for r in rows))
-            entry = self._entry(user_id)
-            if entry["content_hash"] == corpus_hash:
-                return
-
             # Build fresh objects off the event loop, then swap — stale chunks never survive an edit.
             def _build_and_swap() -> None:
                 bm25 = InvertedIndex(user_id=user_id)
                 semantic = ChunkedSemanticSearch()
-                for chunk_id, content, embedding, _content_hash in rows:
+                for chunk_id, content, embedding in rows:
                     bm25.add_document(chunk_id, content, metadata={"content": content})
                     semantic.add_chunk(chunk_id, content, parse_embedding(embedding))
                 self._cache[user_id] = {
@@ -168,13 +182,37 @@ class UserKnowledgeIndex:
         )
         return rrf_search(bm25_results, semantic_results, limit=limit)
 
+    def has_documents(self, user_id: int) -> bool:
+        """Return True when the user's loaded index contains at least one chunk."""
+        return bool(self._entry(user_id)["bm25"].docmap)
+
     async def search(
         self, db: AsyncSession, user_id: int, query: str, limit: int = 5
     ) -> list[dict]:
         """Hybrid search: BM25 + semantic fused by RRF, per-user only."""
         await self.ensure_index(db, user_id)
-        entry = self._entry(user_id)
+        results = await self.search_loaded_batch(user_id, [query], limit=limit)
+        return results[0] if results else []
 
-        query_embedding = (await aembed_texts([query]))[0]
-        # Sync BM25/semantic work off the event loop (T-7-06).
-        return await asyncio.to_thread(self._sync_search, entry, query, query_embedding, limit)
+    async def search_loaded_batch(
+        self, user_id: int, queries: list[str], limit: int = 5
+    ) -> list[list[dict]]:
+        """Run hybrid search for multiple queries using the already-loaded index.
+
+        Callers must call ``ensure_index`` first and release any open DB
+        transaction before invoking this method so ``aembed_texts`` never pins
+        a pooled database connection.
+        """
+        if not queries:
+            return []
+        entry = self._entry(user_id)
+        query_embeddings = await aembed_texts(queries)
+        if not entry["bm25"].docmap:
+            return [[] for _ in queries]
+
+        def _search_all() -> list[list[dict]]:
+            return [
+                self._sync_search(entry, q, emb, limit) for q, emb in zip(queries, query_embeddings)
+            ]
+
+        return await asyncio.to_thread(_search_all)

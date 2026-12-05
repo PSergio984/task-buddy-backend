@@ -31,7 +31,11 @@ def _stt_client() -> OpenAI:
     reuses its connection pool across requests."""
     if not GROQ_API_KEY:
         raise AssistantNotConfiguredError("GROQ_API_KEY is not configured")
-    return OpenAI(api_key=GROQ_API_KEY, base_url="https://api.groq.com/openai/v1")
+    return OpenAI(
+        api_key=GROQ_API_KEY,
+        base_url="https://api.groq.com/openai/v1",
+        timeout=45.0,
+    )
 
 
 def is_blank_transcript(text: str) -> bool:

@@ -223,30 +223,92 @@ def _whitelist_verdict(
     return buckets
 
 
+def _pick_first_hint_duration(
+    task_id: int, chunks: list[dict], history_by_chunk: dict[int, TaskKnowledge]
+) -> Optional[int]:
+    """Select the first valid completed-task duration from retrieved chunks."""
+    for chunk in chunks:
+        knowledge = history_by_chunk.get(chunk["chunk_id"])
+        if knowledge is None or knowledge.task_id is None or knowledge.task_id == task_id:
+            continue
+        duration = float((knowledge.extra_metadata or {}).get("duration_minutes", 0) or 0)
+        if duration > 0:
+            return round(duration)
+    return None
+
+
+async def _resolve_hint_durations(
+    db: AsyncSession, user_id: int, hint_queries: list[tuple[int, str]]
+) -> dict[int, Optional[int]]:
+    """Batch-embed hint queries outside any DB lock and resolve task durations."""
+    if not hint_queries:
+        return {}
+    index = UserKnowledgeIndex()
+    await index.ensure_index(db, user_id)
+    # Release the pooled DB connection before the batch embedding HTTP call.
+    await db.rollback()
+    if not index.has_documents(user_id):
+        return {}
+    chunk_lists = await index.search_loaded_batch(
+        user_id, [q for _, q in hint_queries], limit=HINT_SEARCH_LIMIT
+    )
+    all_chunk_ids = list({c["chunk_id"] for chunks in chunk_lists for c in chunks})
+    if not all_chunk_ids:
+        return {}
+
+    result = await db.execute(
+        select(KnowledgeChunk.id, TaskKnowledge)
+        .join(TaskKnowledge, KnowledgeChunk.knowledge_id == TaskKnowledge.id)
+        .where(
+            KnowledgeChunk.id.in_(all_chunk_ids),
+            TaskKnowledge.source_type == SourceType.HISTORY,
+            TaskKnowledge.user_id == user_id,
+        )
+    )
+    history_by_chunk: dict[int, TaskKnowledge] = {}
+    for chunk_id, knowledge in result.all():
+        history_by_chunk[chunk_id] = knowledge
+    return {
+        task_id: _pick_first_hint_duration(task_id, chunks, history_by_chunk)
+        for (task_id, _), chunks in zip(hint_queries, chunk_lists)
+    }
+
+
 async def _build_rows(db: AsyncSession, user_id: int, pool: list[Task]) -> list[PlanTaskInput]:
     """Pool rows for the LLM prompt: estimates + Memory hints (D-01)."""
-    hint_tasks = [t for t in pool if t.estimated_effort_minutes is None][:HINT_LIMIT]
-    hint_by_task: dict[int, Optional[int]] = {}
-    for task in hint_tasks:
-        hint_by_task[task.id] = await resolve_effort_minutes(db, user_id, task)
-
-    rows: list[PlanTaskInput] = []
+    snap_rows: list[tuple[int, str, str, Optional[str], str, Optional[int]]] = []
+    hint_queries: list[tuple[int, str]] = []
     for task in pool:
         description = task.description or ""
         if len(description) > MAX_DESC_CHARS:
             description = description[: MAX_DESC_CHARS - 1] + "…"
-        rows.append(
-            PlanTaskInput(
-                task_id=task.id,
-                title=task.title,
-                description=description,
-                due_date=task.due_date.isoformat() if task.due_date else None,
-                priority=task.priority.value,
-                estimated_effort_minutes=task.estimated_effort_minutes,
-                memory_hint_minutes=hint_by_task.get(task.id),
+        snap_rows.append(
+            (
+                task.id,
+                task.title,
+                description,
+                task.due_date.isoformat() if task.due_date else None,
+                task.priority.value,
+                task.estimated_effort_minutes,
             )
         )
-    return rows
+        if task.estimated_effort_minutes is None and len(hint_queries) < HINT_LIMIT:
+            hint_queries.append((task.id, build_history_content(task.title, task.description)))
+
+    hint_by_task = await _resolve_hint_durations(db, user_id, hint_queries)
+
+    return [
+        PlanTaskInput(
+            task_id=task_id,
+            title=title,
+            description=description,
+            due_date=due_iso,
+            priority=priority,
+            estimated_effort_minutes=est,
+            memory_hint_minutes=hint_by_task.get(task_id),
+        )
+        for task_id, title, description, due_iso, priority, est in snap_rows
+    ]
 
 
 @dataclass
@@ -342,10 +404,10 @@ async def create_plan(
             minutes,
         )
 
-    rows = await _build_rows(db, user_id, pool)
-    # Snapshot pool ids: the rollback below expires every ORM instance, so any
-    # later attribute access would lazy-load outside a greenlet context.
+    # Snapshot pool ids before _build_rows, because _build_rows may rollback to
+    # release the DB connection across batch embedding requests.
     pool_ids = {t.id for t in pool}
+    rows = await _build_rows(db, user_id, pool)
     # All DB work above was read-only; end the transaction so the pooled
     # connection returns to the pool before the seconds-long LLM call
     # (audit #27). Persistence below re-acquires it for the flush.

@@ -60,7 +60,9 @@ from app.security import (
     get_current_user,
     get_password_hash,
     get_subject_for_token_type,
+    is_token_blacklisted,
     oauth2_scheme,
+    reset_token_expire_time,
     verify_password,
 )
 
@@ -513,6 +515,12 @@ async def reset_password(
     """
     Reset user password using a valid reset token.
     """
+    if await is_token_blacklisted(reset_password_data.token):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Reset token has already been used",
+        )
+
     subject = get_subject_for_token_type(reset_password_data.token, expected_type="reset")
     try:
         user_id = int(subject)
@@ -538,6 +546,7 @@ async def reset_password(
     hashed_password = get_password_hash(reset_password_data.new_password)
     await user_crud.update_user(db, db_user=user, update_data={"password": hashed_password})
     await db.commit()
+    await blacklist_token(reset_password_data.token, expires_in=reset_token_expire_time() * 60)
 
     background_tasks.add_task(tasks.send_password_changed_confirmation, to_email=user.email)
 
