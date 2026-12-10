@@ -372,9 +372,13 @@ async def _fetch_tasks_to_process(db, now: datetime) -> list[Task]:
 
 def _redacted_endpoint(endpoint: str) -> str:
     """Keep scheme+host only; push endpoints embed capability secrets."""
-    parsed = urlparse(endpoint)
-    if parsed.scheme and parsed.netloc:
-        return f"{parsed.scheme}://{parsed.netloc}/..."
+    try:
+        parsed = urlparse(endpoint)
+        host = parsed.hostname
+    except ValueError:
+        return "<redacted>"
+    if parsed.scheme and host:
+        return f"{parsed.scheme}://{host}/..."
     return "<redacted>"
 
 

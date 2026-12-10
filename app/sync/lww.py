@@ -5,7 +5,7 @@ The router (app/api/routers/sync.py) loads rows, calls decide_apply, and
 persists; this module only decides and shapes.
 """
 
-from datetime import datetime
+from datetime import datetime, timezone
 
 from app.schemas.sync import SyncEntity
 
@@ -108,7 +108,10 @@ def merge_payload(payload: dict, whitelist: set[str]) -> dict:
         if k not in whitelist:
             continue
         if k == "due_date" and isinstance(v, str):
-            merged[k] = datetime.fromisoformat(v.replace("Z", "+00:00"))
+            dt = datetime.fromisoformat(v.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            merged[k] = dt
         else:
             merged[k] = v
     return merged

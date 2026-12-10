@@ -164,6 +164,47 @@ async def blacklist_token(token: str, expires_in: int) -> None:
         raise
 
 
+async def claim_reset_token(token: str, expires_in: int) -> bool:
+    """Atomically claim a one-time password reset token in Redis (fail-closed).
+
+    Uses SET ... EX ... NX so concurrent requests cannot both claim the same
+    token. Raises on Redis unavailability so callers fail closed instead of
+    allowing replay during an outage.
+    """
+    client = get_redis_client()
+    if client is None:
+        raise RuntimeError("Redis client is not initialized; cannot claim reset token.")
+    token_hash = hashlib.sha256(token.encode()).hexdigest()
+    key = f"blacklist:{token_hash}"
+    try:
+        claimed = await client.set(key, "true", ex=expires_in, nx=True)
+        return bool(claimed)
+    except RuntimeError as e:
+        if "Event loop is closed" in str(e):
+            global _redis_client
+            _redis_client = None
+            client = get_redis_client()
+            if client is None:
+                raise RuntimeError(
+                    "Redis client is not initialized; cannot claim reset token."
+                ) from e
+            claimed = await client.set(key, "true", ex=expires_in, nx=True)
+            return bool(claimed)
+        raise
+
+
+async def release_reset_token(token: str) -> None:
+    """Best-effort release of a claimed reset token after a failed DB commit."""
+    client = get_redis_client()
+    if client is None:
+        return
+    token_hash = hashlib.sha256(token.encode()).hexdigest()
+    try:
+        await client.delete(f"blacklist:{token_hash}")
+    except Exception:
+        logger.exception("Failed to release reset token claim in Redis")
+
+
 async def is_token_blacklisted(token: str) -> bool:
     """
     Check if a JWT token exists in the Redis blacklist.

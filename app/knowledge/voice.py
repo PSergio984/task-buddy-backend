@@ -35,6 +35,7 @@ def _stt_client() -> OpenAI:
         api_key=GROQ_API_KEY,
         base_url="https://api.groq.com/openai/v1",
         timeout=45.0,
+        max_retries=0,
     )
 
 

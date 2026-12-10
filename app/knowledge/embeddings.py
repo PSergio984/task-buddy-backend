@@ -37,7 +37,7 @@ def _openai_client():
 
     if not OPENAI_API_KEY:
         raise RuntimeError("OPENAI_API_KEY is not configured")
-    return OpenAI(api_key=OPENAI_API_KEY, timeout=EMBEDDING_REQUEST_TIMEOUT_S)
+    return OpenAI(api_key=OPENAI_API_KEY, timeout=EMBEDDING_REQUEST_TIMEOUT_S, max_retries=0)
 
 
 def _jina_client():
@@ -50,6 +50,7 @@ def _jina_client():
         api_key=JINA_API_KEY,
         base_url="https://api.jina.ai/v1",
         timeout=EMBEDDING_REQUEST_TIMEOUT_S,
+        max_retries=0,
     )
 
 

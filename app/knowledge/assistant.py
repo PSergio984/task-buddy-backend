@@ -89,10 +89,11 @@ def _openai_client() -> OpenAI:
             api_key=GROQ_API_KEY,
             base_url="https://api.groq.com/openai/v1",
             timeout=LLM_REQUEST_TIMEOUT_S,
+            max_retries=0,
         )
     if not OPENAI_API_KEY:
         raise AssistantNotConfiguredError("OPENAI_API_KEY is not configured")
-    return OpenAI(api_key=OPENAI_API_KEY, timeout=LLM_REQUEST_TIMEOUT_S)
+    return OpenAI(api_key=OPENAI_API_KEY, timeout=LLM_REQUEST_TIMEOUT_S, max_retries=0)
 
 
 def _async_openai_client() -> AsyncOpenAI:
@@ -104,10 +105,11 @@ def _async_openai_client() -> AsyncOpenAI:
             api_key=GROQ_API_KEY,
             base_url="https://api.groq.com/openai/v1",
             timeout=LLM_REQUEST_TIMEOUT_S,
+            max_retries=0,
         )
     if not OPENAI_API_KEY:
         raise AssistantNotConfiguredError("OPENAI_API_KEY is not configured")
-    return AsyncOpenAI(api_key=OPENAI_API_KEY, timeout=LLM_REQUEST_TIMEOUT_S)
+    return AsyncOpenAI(api_key=OPENAI_API_KEY, timeout=LLM_REQUEST_TIMEOUT_S, max_retries=0)
 
 
 def _call_completion(

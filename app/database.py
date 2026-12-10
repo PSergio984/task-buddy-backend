@@ -2,6 +2,7 @@ import logging
 from typing import Any
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
+from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.config import config
@@ -88,6 +89,15 @@ engine_options: dict[str, Any] = {
 
 # Create the async engine
 engine = create_async_engine(ASYNC_DATABASE_URL, connect_args=connect_args, **engine_options)
+
+if ASYNC_DATABASE_URL.startswith("sqlite"):
+
+    @event.listens_for(engine.sync_engine, "connect")
+    def _set_sqlite_pragma(dbapi_connection: Any, connection_record: Any) -> None:
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
 
 # Create the session factory
 AsyncSessionLocal = async_sessionmaker(

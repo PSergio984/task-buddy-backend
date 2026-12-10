@@ -100,7 +100,6 @@ async def create_project(
 
     # Invalidate cache
     await delete_cached_user_keys(current_user.id, f"cache:projects_list:{current_user.id}:")
-    await invalidate_task_cache(current_user.id)
 
     return db_project
 
@@ -194,7 +193,6 @@ async def update_project(
 
     # Invalidate cache
     await delete_cached_user_keys(current_user.id, f"cache:projects_list:{current_user.id}:")
-    await invalidate_task_cache(current_user.id)
 
     return db_project
 
@@ -244,6 +242,5 @@ async def reorder_projects(
 
     # Invalidate cache
     await delete_cached_user_keys(current_user.id, f"cache:projects_list:{current_user.id}:")
-    await invalidate_task_cache(current_user.id)
 
     return {"message": "Projects reordered successfully"}

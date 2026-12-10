@@ -19,9 +19,9 @@ from app.models.breakdown import BreakdownAnswer
 from app.models.budget import LlmUsageReservation
 from app.models.knowledge import SourceType, TaskKnowledge
 from app.models.task import SubTask, Task
-from app.security import create_reset_token
+from app.security import claim_reset_token, create_reset_token
 from app.sync.lww import merge_payload
-from app.tasks import _process_reminders_async
+from app.tasks import _process_reminders_async, _redacted_endpoint
 from tests.conftest import TestSessionLocal
 from tests.test_sync_api import confirm_user, login_user, post_sync, register_user
 
@@ -91,6 +91,43 @@ async def test_delete_task_with_breakdown_and_subtasks_under_fk_constraints(
         await db.execute(select(SubTask).where(SubTask.task_id == t2["id"]))
     ).scalar_one_or_none() is None
 
+    # Project delete with delete_tasks=true cascades through Task -> BreakdownAnswer & SubTask.
+    proj = (
+        await async_client.post("/api/v1/projects/", json={"name": "CascadeProj"}, headers=headers)
+    ).json()
+    t3 = (
+        await async_client.post(
+            "/api/v1/tasks/",
+            json={"title": "Project cascade parent", "project_id": proj["id"]},
+            headers=headers,
+        )
+    ).json()
+    db.add(SubTask(user_id=user["id"], task_id=t3["id"], title="Proj child subtask"))
+    db.add(
+        BreakdownAnswer(
+            user_id=user["id"],
+            context_task_id=t3["id"],
+            answer="{}",
+            model="gpt",
+            prompt_tokens=1,
+            completion_tokens=1,
+            total_tokens=2,
+        )
+    )
+    await db.commit()
+
+    del_proj = await async_client.delete(
+        f"/api/v1/projects/{proj['id']}?delete_tasks=true", headers=headers
+    )
+    assert del_proj.status_code == 200
+    assert (await db.execute(select(Task).where(Task.id == t3["id"]))).scalar_one_or_none() is None
+    assert (
+        await db.execute(select(SubTask).where(SubTask.task_id == t3["id"]))
+    ).scalar_one_or_none() is None
+    assert (
+        await db.execute(select(BreakdownAnswer).where(BreakdownAnswer.context_task_id == t3["id"]))
+    ).scalar_one_or_none() is None
+
 
 @pytest.mark.anyio
 async def test_sync_and_delete_project_invalidate_task_cache(
@@ -131,7 +168,20 @@ async def test_sync_and_delete_project_invalidate_task_cache(
     proj = (
         await async_client.post("/api/v1/projects/", json={"name": "TempProj"}, headers=headers)
     ).json()
-    inv_proj.reset_mock()
+    inv_proj.assert_not_called()
+
+    upd_proj = await async_client.put(
+        f"/api/v1/projects/{proj['id']}", json={"name": "TempProj2"}, headers=headers
+    )
+    assert upd_proj.status_code == 200
+    inv_proj.assert_not_called()
+
+    reorder_proj = await async_client.post(
+        "/api/v1/projects/reorder", json=[proj["id"]], headers=headers
+    )
+    assert reorder_proj.status_code == 200
+    inv_proj.assert_not_called()
+
     del_proj = await async_client.delete(
         f"/api/v1/projects/{proj['id']}?delete_tasks=true", headers=headers
     )
@@ -183,12 +233,16 @@ async def test_project_duplicate_rename_returns_400_and_sync_conflict(
 
 
 def test_merge_payload_parses_due_date_string_to_datetime() -> None:
-    """ISO due_date strings are converted to datetime objects for asyncpg compatibility."""
+    """ISO due_date strings are converted to UTC-aware datetime objects for asyncpg compatibility."""
     merged = merge_payload(
         {"due_date": "2026-12-10T12:00:00Z", "title": "x"}, {"due_date", "title"}
     )
     assert isinstance(merged["due_date"], datetime)
-    assert merged["due_date"].tzinfo is not None
+    assert merged["due_date"].tzinfo == timezone.utc
+
+    merged_naive = merge_payload({"due_date": "2026-12-10T12:00:00"}, {"due_date"})
+    assert isinstance(merged_naive["due_date"], datetime)
+    assert merged_naive["due_date"].tzinfo == timezone.utc
 
 
 @pytest.mark.anyio
@@ -334,20 +388,19 @@ async def test_process_reminders_closes_db_session_before_push_and_email(
 async def test_reset_password_token_cannot_be_replayed(
     db: AsyncSession, async_client: AsyncClient, mocker: Any
 ) -> None:
-    """Password reset token is blacklisted on first use and rejected on replay."""
+    """Password reset token is atomically claimed on first use and rejected on replay."""
     user = await register_user(db, async_client, "reset_once", "reset_once@example.com")
     token = create_reset_token(user["id"])
 
-    blacklisted: set[str] = set()
+    claimed_tokens: set[str] = set()
 
-    async def _fake_blacklist(tok: str, expires_in: int) -> None:
-        blacklisted.add(tok)
+    async def _fake_claim(tok: str, expires_in: int) -> bool:
+        if tok in claimed_tokens:
+            return False
+        claimed_tokens.add(tok)
+        return True
 
-    async def _fake_is_blacklisted(tok: str) -> bool:
-        return tok in blacklisted
-
-    mocker.patch("app.api.routers.user.blacklist_token", side_effect=_fake_blacklist)
-    mocker.patch("app.api.routers.user.is_token_blacklisted", side_effect=_fake_is_blacklisted)
+    mocker.patch("app.api.routers.user.claim_reset_token", side_effect=_fake_claim)
 
     first = await async_client.post(
         "/api/v1/users/reset-password",
@@ -360,3 +413,75 @@ async def test_reset_password_token_cannot_be_replayed(
         json={"token": token, "new_password": "AnotherPassword123!"},
     )
     assert replay.status_code == 400
+
+
+@pytest.mark.anyio
+async def test_reset_password_fails_closed_on_redis_outage(
+    db: AsyncSession, async_client: AsyncClient, mocker: Any
+) -> None:
+    """When Redis is unavailable, claim_reset_token fails closed and reset-password returns 503."""
+    user = await register_user(db, async_client, "reset_down", "reset_down@example.com")
+    token = create_reset_token(user["id"])
+
+    mocker.patch("app.security.get_redis_client", return_value=None)
+    with pytest.raises(RuntimeError):
+        await claim_reset_token(token, expires_in=600)
+
+    resp = await async_client.post(
+        "/api/v1/users/reset-password",
+        json={"token": token, "new_password": "NewPassword123!"},
+    )
+    assert resp.status_code == 503
+
+
+@pytest.mark.anyio
+async def test_reset_password_releases_claim_on_db_commit_failure(
+    db: AsyncSession, async_client: AsyncClient, mocker: Any
+) -> None:
+    """A DB commit failure releases the Redis reset-token claim instead of burning the token."""
+    user = await register_user(db, async_client, "reset_rel", "reset_rel@example.com")
+    token = create_reset_token(user["id"])
+
+    mocker.patch("app.api.routers.user.claim_reset_token", return_value=True)
+    release_spy = mocker.patch("app.api.routers.user.release_reset_token")
+    mocker.patch.object(AsyncSession, "commit", side_effect=RuntimeError("db boom"))
+
+    with pytest.raises(RuntimeError, match="db boom"):
+        await async_client.post(
+            "/api/v1/users/reset-password",
+            json={"token": token, "new_password": "NewPassword123!"},
+        )
+    release_spy.assert_awaited_once_with(token)
+
+
+def test_redacted_endpoint_strips_userinfo_and_handles_malformed_urls() -> None:
+    """Push endpoint redaction drops URL userinfo and never raises on malformed URLs."""
+    assert (
+        _redacted_endpoint("https://user:secret@fcm.googleapis.com/fcm/send/cap-token")
+        == "https://fcm.googleapis.com/..."
+    )
+    assert _redacted_endpoint("https://[::1") == "<redacted>"
+    assert _redacted_endpoint("not-a-url") == "<redacted>"
+
+
+def test_openai_clients_disable_retries(mocker: Any) -> None:
+    """All OpenAI/AsyncOpenAI constructors set max_retries=0 so timeout is a hard cap."""
+    from app.knowledge import assistant, embeddings, voice
+
+    mocker.patch.object(assistant, "LLM_PROVIDER", "openai")
+    mocker.patch.object(assistant, "OPENAI_API_KEY", "sk-test")
+    mocker.patch.object(assistant, "GROQ_API_KEY", "gsk-test")
+    mocker.patch.object(embeddings, "OPENAI_API_KEY", "sk-test")
+    mocker.patch.object(embeddings, "JINA_API_KEY", "jina-test")
+    mocker.patch.object(voice, "GROQ_API_KEY", "gsk-test")
+    voice._stt_client.cache_clear()
+
+    assert assistant._openai_client().max_retries == 0
+    assert assistant._async_openai_client().max_retries == 0
+    mocker.patch.object(assistant, "LLM_PROVIDER", "groq")
+    assert assistant._openai_client().max_retries == 0
+    assert assistant._async_openai_client().max_retries == 0
+
+    assert embeddings._openai_client().max_retries == 0
+    assert embeddings._jina_client().max_retries == 0
+    assert voice._stt_client().max_retries == 0
