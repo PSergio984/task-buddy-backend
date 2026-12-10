@@ -53,6 +53,7 @@ from app.schemas.user import (
 from app.security import (
     authenticate_user,
     blacklist_token,
+    claim_reset_token,
     create_access_token,
     create_confirm_token,
     create_reset_token,
@@ -61,6 +62,8 @@ from app.security import (
     get_password_hash,
     get_subject_for_token_type,
     oauth2_scheme,
+    release_reset_token,
+    reset_token_expire_time,
     verify_password,
 )
 
@@ -535,9 +538,30 @@ async def reset_password(
             detail=USER_NOT_FOUND,
         )
 
-    hashed_password = get_password_hash(reset_password_data.new_password)
-    await user_crud.update_user(db, db_user=user, update_data={"password": hashed_password})
-    await db.commit()
+    try:
+        claimed = await claim_reset_token(
+            reset_password_data.token, expires_in=reset_token_expire_time() * 60
+        )
+    except Exception as exc:
+        logger.exception("Reset token claim failed (Redis unavailable)")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Password reset service temporarily unavailable",
+        ) from exc
+    if not claimed:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Reset token has already been used",
+        )
+
+    try:
+        hashed_password = get_password_hash(reset_password_data.new_password)
+        await user_crud.update_user(db, db_user=user, update_data={"password": hashed_password})
+        await db.commit()
+    except Exception:
+        await db.rollback()
+        await release_reset_token(reset_password_data.token)
+        raise
 
     background_tasks.add_task(tasks.send_password_changed_confirmation, to_email=user.email)
 

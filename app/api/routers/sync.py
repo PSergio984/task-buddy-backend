@@ -6,11 +6,14 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response
 from sqlalchemy import CursorResult, delete, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.routers.task import invalidate_task_cache
 from app.config import RATE_LIMIT_SYNC
 from app.dependencies import get_db
 from app.knowledge.history import delete_history_knowledge_task, ingest_history_task
+from app.libs.cache import delete_cached_user_keys
 from app.limiter import limiter
 from app.models.project import Project
 from app.models.task import SubTask, Task
@@ -168,15 +171,20 @@ async def _merge_changes(
                 # partially applying or crashing with an unhandled IntegrityError.
                 await _record_unapplied(db, model, change, user_id, not_found, conflicts)
                 continue
-            update_result: CursorResult = await db.execute(  # type: ignore[assignment]
-                update(model)
-                .where(
-                    model.id == change.id,
-                    model.user_id == user_id,
-                    model.updated_at < change.client_updated_at,
-                )
-                .values(**merged, updated_at=change.client_updated_at)
-            )
+            try:
+                async with db.begin_nested():
+                    update_result: CursorResult = await db.execute(  # type: ignore[assignment]
+                        update(model)
+                        .where(
+                            model.id == change.id,
+                            model.user_id == user_id,
+                            model.updated_at < change.client_updated_at,
+                        )
+                        .values(**merged, updated_at=change.client_updated_at)
+                    )
+            except IntegrityError:
+                await _record_unapplied(db, model, change, user_id, not_found, conflicts)
+                continue
             if update_result.rowcount == 0:
                 await _record_unapplied(db, model, change, user_id, not_found, conflicts)
                 continue
@@ -247,6 +255,10 @@ async def sync(
         high_water = datetime.now(timezone.utc)
 
     await db.commit()
+
+    if applied:
+        await invalidate_task_cache(current_user.id)
+        await delete_cached_user_keys(current_user.id, f"cache:projects_list:{current_user.id}:")
 
     for task_id, completed in completion_flips:
         # D-05/D-11 REST parity: sync-driven completion flips feed the history

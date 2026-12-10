@@ -104,26 +104,7 @@ async def daily_llm_tokens_used(db: AsyncSession, user_id: int) -> int:
     )
 
 
-async def check_llm_budget(db: AsyncSession, user_id: int) -> None:
-    """Legacy check-before-call gate (superseded by the ADR 0002 reservation seam).
-
-    Retained only until all call sites are rewired; new LLM endpoints must use
-    :func:`reserve_llm_budget` instead of this SUM-based check.
-    """
-    if LLM_DAILY_TOKEN_BUDGET <= 0:
-        return
-    used = await daily_llm_tokens_used(db, user_id)
-    if used >= LLM_DAILY_TOKEN_BUDGET:
-        logger.warning(
-            "LLM daily budget exhausted user=%s used=%s limit=%s",
-            user_id,
-            used,
-            LLM_DAILY_TOKEN_BUDGET,
-        )
-        raise BudgetExceededError(f"daily LLM budget exhausted: {used} >= {LLM_DAILY_TOKEN_BUDGET}")
-
-
-async def reserve_llm_budget(db: AsyncSession, user_id: int, estimate: int) -> None:
+async def reserve_llm_budget(db: AsyncSession, user_id: int, estimate: int) -> date:
     """Atomically prepay ``estimate`` tokens against today's daily cap (ADR 0002).
 
     Lazily creates today's counter row via ``ON CONFLICT DO NOTHING`` (the DB
@@ -133,10 +114,13 @@ async def reserve_llm_budget(db: AsyncSession, user_id: int, estimate: int) -> N
 
     Ends with its own ``await db.commit()`` BEFORE any provider call so no row
     lock survives into the LLM request. A cap ≤ 0 disables the gate entirely.
+    Returns the UTC ``date`` the reservation was booked against so callers pass
+    that exact day to ``reconcile_llm_usage`` / ``refund_llm_reservation``
+    even across a midnight UTC rollover.
     """
-    if LLM_DAILY_TOKEN_BUDGET <= 0:
-        return
     utc_today = _utc_today()
+    if LLM_DAILY_TOKEN_BUDGET <= 0:
+        return utc_today
 
     # Lazy first-of-day row creation, dialect-switched for SQLite tests vs
     # Postgres production (both expose on_conflict_do_nothing).
@@ -183,9 +167,12 @@ async def reserve_llm_budget(db: AsyncSession, user_id: int, estimate: int) -> N
 
     # Commit BEFORE the provider call — see the module commit-boundary note.
     await db.commit()
+    return utc_today
 
 
-async def refund_llm_reservation(db: AsyncSession, user_id: int, estimate: int) -> None:
+async def refund_llm_reservation(
+    db: AsyncSession, user_id: int, estimate: int, day: date | None = None
+) -> None:
     """Return a prepaid ``estimate`` when the provider call aborts (ADR 0002).
 
     Unconditional keyed UPDATE — no CAS predicate needed because refunds fire
@@ -197,7 +184,7 @@ async def refund_llm_reservation(db: AsyncSession, user_id: int, estimate: int) 
     """
     if LLM_DAILY_TOKEN_BUDGET <= 0:
         return
-    utc_today = _utc_today()
+    utc_today = day or _utc_today()
     result: CursorResult = await db.execute(  # type: ignore[assignment]
         update(LlmUsageReservation)
         .where(
@@ -217,7 +204,13 @@ async def refund_llm_reservation(db: AsyncSession, user_id: int, estimate: int) 
     await db.commit()
 
 
-async def reconcile_llm_usage(db: AsyncSession, user_id: int, estimate: int, actual: int) -> None:
+async def reconcile_llm_usage(
+    db: AsyncSession,
+    user_id: int,
+    estimate: int,
+    actual: int,
+    day: date | None = None,
+) -> None:
     """Reconcile today's reservation by the net delta ``actual - estimate``.
 
     Flush-style only — deliberately NO commit here; the update persists when
@@ -227,7 +220,7 @@ async def reconcile_llm_usage(db: AsyncSession, user_id: int, estimate: int, act
     """
     if LLM_DAILY_TOKEN_BUDGET <= 0:
         return
-    utc_today = _utc_today()
+    utc_today = day or _utc_today()
     result: CursorResult = await db.execute(  # type: ignore[assignment]
         update(LlmUsageReservation)
         .where(

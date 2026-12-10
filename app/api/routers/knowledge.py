@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 from collections.abc import AsyncGenerator
+from datetime import date
 from typing import Annotated, Any, Optional
 
 import anyio
@@ -312,7 +313,7 @@ async def ask_knowledge(
     # concurrent requests can never oversubscribe the cap. The foreign-task
     # 404 above stays BEFORE this reservation so zero-spend-on-404 holds.
     try:
-        await reserve_llm_budget(db, user_id, LLM_ASK_RESERVE_TOKENS)
+        reserved_day = await reserve_llm_budget(db, user_id, LLM_ASK_RESERVE_TOKENS)
     except BudgetExceededError as exc:
         raise HTTPException(
             status_code=429,
@@ -324,7 +325,7 @@ async def ask_knowledge(
         answer_row = await assistant.ask(db, db_task, ask_in.query)
     except AssistantNotConfiguredError as exc:
         logger.warning("knowledge ask not configured for task=%s: %s", task_id, exc)
-        await refund_llm_reservation(db, user_id, LLM_ASK_RESERVE_TOKENS)
+        await refund_llm_reservation(db, user_id, LLM_ASK_RESERVE_TOKENS, day=reserved_day)
         raise HTTPException(status_code=503, detail=AI_NOT_CONFIGURED) from exc
     except openai.APIError as exc:
         # Key set but the provider failed (401/429/network) — still a 503,
@@ -335,13 +336,13 @@ async def ask_knowledge(
             exc,
             exc.__cause__,
         )
-        await refund_llm_reservation(db, user_id, LLM_ASK_RESERVE_TOKENS)
+        await refund_llm_reservation(db, user_id, LLM_ASK_RESERVE_TOKENS, day=reserved_day)
         raise HTTPException(status_code=503, detail=AI_UNAVAILABLE) from exc
     except RuntimeError as exc:
         # Embedding path raises RuntimeError when the OpenAI key is missing
         # (config-level); surface the same 503 as the completion path.
         logger.warning("knowledge ask not configured (embeddings) task=%s: %s", task_id, exc)
-        await refund_llm_reservation(db, user_id, LLM_ASK_RESERVE_TOKENS)
+        await refund_llm_reservation(db, user_id, LLM_ASK_RESERVE_TOKENS, day=reserved_day)
         raise HTTPException(status_code=503, detail=AI_NOT_CONFIGURED) from exc
     except asyncio.CancelledError:
         # Disconnect/shutdown skips `except Exception` entirely — rescue the
@@ -349,7 +350,9 @@ async def ask_knowledge(
         # refund), then let the cancellation propagate.
         logger.warning("knowledge ask cancelled for task=%s", task_id)
         with anyio.CancelScope(shield=True):
-            await _rescue_ask_reservation(db, user_id, task_id, locals().get("assistant"))
+            await _rescue_ask_reservation(
+                db, user_id, task_id, locals().get("assistant"), day=reserved_day
+            )
         raise
     except Exception:
         # Any other failure after the reserve would leak the prepaid tokens
@@ -357,7 +360,9 @@ async def ask_knowledge(
         # the session's transaction, so roll back first — and settle rather
         # than refund when generation already consumed provider tokens.
         logger.exception("knowledge ask failed for task=%s", task_id)
-        await _rescue_ask_reservation(db, user_id, task_id, locals().get("assistant"))
+        await _rescue_ask_reservation(
+            db, user_id, task_id, locals().get("assistant"), day=reserved_day
+        )
         raise
 
     # Reconcile the reservation to actual spend (flush-only); the final
@@ -365,7 +370,7 @@ async def ask_knowledge(
     # reserved amount (conservative, never under-bills — the usage_reported
     # convention from the ask stream).
     actual = answer_row.total_tokens or LLM_ASK_RESERVE_TOKENS
-    await reconcile_llm_usage(db, user_id, LLM_ASK_RESERVE_TOKENS, actual)
+    await reconcile_llm_usage(db, user_id, LLM_ASK_RESERVE_TOKENS, actual, day=reserved_day)
     await db.commit()
     await db.refresh(answer_row)
 
@@ -419,6 +424,7 @@ async def _done_frame(
     usage_reported: bool,
     user_id: int,
     task_id: int,
+    day: date | None = None,
 ) -> str:
     """Reconcile the reservation to actual spend, commit, then emit ``done``.
 
@@ -426,7 +432,7 @@ async def _done_frame(
     (conservative, never under-bills).
     """
     actual = answer_row.total_tokens if usage_reported else LLM_ASK_RESERVE_TOKENS
-    await reconcile_llm_usage(db, user_id, LLM_ASK_RESERVE_TOKENS, actual)
+    await reconcile_llm_usage(db, user_id, LLM_ASK_RESERVE_TOKENS, actual, day=day)
     await db.commit()
     return _sse_frame(
         "done",
@@ -446,7 +452,9 @@ async def _done_frame(
     )
 
 
-async def _refund_reservation(db: AsyncSession, user_id: int, task_id: int) -> bool:
+async def _refund_reservation(
+    db: AsyncSession, user_id: int, task_id: int, day: date | None = None
+) -> bool:
     """Roll back pending ORM state, refund the prepaid estimate, report success.
 
     The rollback matters when the failure landed after ``create_answer``'s
@@ -454,14 +462,16 @@ async def _refund_reservation(db: AsyncSession, user_id: int, task_id: int) -> b
     """
     try:
         await db.rollback()
-        await refund_llm_reservation(db, user_id, LLM_ASK_RESERVE_TOKENS)
+        await refund_llm_reservation(db, user_id, LLM_ASK_RESERVE_TOKENS, day=day)
         return True
     except Exception:
         logger.exception("stream refund failed for task=%s", task_id)
         return False
 
 
-async def _settle_reservation(db: AsyncSession, user_id: int, task_id: int, actual: int) -> bool:
+async def _settle_reservation(
+    db: AsyncSession, user_id: int, task_id: int, actual: int, day: date | None = None
+) -> bool:
     """Charge the reservation on abort paths where generation was consumed.
 
     A disconnect is not a provider failure: the work happened, so settle the
@@ -472,7 +482,7 @@ async def _settle_reservation(db: AsyncSession, user_id: int, task_id: int, actu
     """
     try:
         await db.rollback()
-        await reconcile_llm_usage(db, user_id, LLM_ASK_RESERVE_TOKENS, actual)
+        await reconcile_llm_usage(db, user_id, LLM_ASK_RESERVE_TOKENS, actual, day=day)
         await db.commit()
     except Exception:
         logger.exception("stream settlement failed for task=%s", task_id)
@@ -487,6 +497,7 @@ async def _abort_stream_reservation(
     stream_ctx: AskStreamContext,
     usage_reported: bool,
     stream_tokens: int,
+    day: date | None = None,
 ) -> bool:
     """Settle an aborted stream's reservation. generation_started is the
     boundary: before the provider request nothing billable happened (refund);
@@ -497,8 +508,9 @@ async def _abort_stream_reservation(
             user_id,
             task_id,
             stream_tokens if usage_reported else LLM_ASK_RESERVE_TOKENS,
+            day=day,
         )
-    return await _refund_reservation(db, user_id, task_id)
+    return await _refund_reservation(db, user_id, task_id, day=day)
 
 
 async def _rescue_ask_reservation(
@@ -506,6 +518,7 @@ async def _rescue_ask_reservation(
     user_id: int,
     task_id: int,
     assistant: Optional[KnowledgeAssistant],
+    day: date | None = None,
 ) -> None:
     """Best-effort rescue for a failed /ask: settle when generation already
     produced a record (provider tokens consumed — a later citations/judge/
@@ -514,10 +527,14 @@ async def _rescue_ask_reservation(
     try:
         await db.rollback()
         if record is None:
-            await refund_llm_reservation(db, user_id, LLM_ASK_RESERVE_TOKENS)
+            await refund_llm_reservation(db, user_id, LLM_ASK_RESERVE_TOKENS, day=day)
         else:
             await reconcile_llm_usage(
-                db, user_id, LLM_ASK_RESERVE_TOKENS, record.total_tokens or LLM_ASK_RESERVE_TOKENS
+                db,
+                user_id,
+                LLM_ASK_RESERVE_TOKENS,
+                record.total_tokens or LLM_ASK_RESERVE_TOKENS,
+                day=day,
             )
             await db.commit()
     except Exception:
@@ -530,6 +547,7 @@ async def _knowledge_sse_stream(
     stream_ctx: AskStreamContext,
     user_id: int,
     task_id: int,
+    reserved_day: date | None = None,
 ) -> AsyncGenerator[str, None]:
     """Map ask_stream events to SSE frames; reconcile/refund the reservation."""
     usage_reported = True
@@ -549,7 +567,9 @@ async def _knowledge_sse_stream(
                 usage_reported = event["usage_reported"]
                 stream_tokens = event["record"].total_tokens
             elif kind == "answer":
-                frame = await _done_frame(db, event["answer"], usage_reported, user_id, task_id)
+                frame = await _done_frame(
+                    db, event["answer"], usage_reported, user_id, task_id, day=reserved_day
+                )
                 # Settled once reconcile+commit land — before the done frame is
                 # yielded, so a disconnect at this exact yield can't over-refund.
                 settled = True
@@ -563,7 +583,7 @@ async def _knowledge_sse_stream(
         # as a terminal error event, then the stream closes.
         logger.warning("knowledge ask stream provider error for task=%s: %s", task_id, exc)
         settled = await _abort_stream_reservation(
-            db, user_id, task_id, stream_ctx, usage_reported, stream_tokens
+            db, user_id, task_id, stream_ctx, usage_reported, stream_tokens, day=reserved_day
         )
         yield _sse_frame("error", {"code": "provider_error", "message": "AI service unavailable"})
     except Exception:
@@ -571,7 +591,7 @@ async def _knowledge_sse_stream(
         # close with a terminal error frame rather than an abrupt abort.
         logger.exception("knowledge ask stream failed for task=%s", task_id)
         settled = await _abort_stream_reservation(
-            db, user_id, task_id, stream_ctx, usage_reported, stream_tokens
+            db, user_id, task_id, stream_ctx, usage_reported, stream_tokens, day=reserved_day
         )
         yield _sse_frame("error", {"code": "internal_error", "message": "AI service unavailable"})
     finally:
@@ -586,9 +606,10 @@ async def _knowledge_sse_stream(
                         user_id,
                         task_id,
                         stream_tokens if usage_reported else LLM_ASK_RESERVE_TOKENS,
+                        day=reserved_day,
                     )
                 else:
-                    await _refund_reservation(db, user_id, task_id)
+                    await _refund_reservation(db, user_id, task_id, day=reserved_day)
 
 
 @router.post(
@@ -628,7 +649,7 @@ async def ask_knowledge_stream(
 
     # Same ADR 0002 reservation as /ask, still AFTER the zero-spend 404.
     try:
-        await reserve_llm_budget(db, user_id, LLM_ASK_RESERVE_TOKENS)
+        reserved_day = await reserve_llm_budget(db, user_id, LLM_ASK_RESERVE_TOKENS)
     except BudgetExceededError as exc:
         raise HTTPException(
             status_code=429,
@@ -642,7 +663,7 @@ async def ask_knowledge_stream(
         # AssistantNotConfiguredError + the planner's bare RuntimeErrors mean
         # "not configured"; a real provider failure means "unavailable".
         logger.warning("knowledge ask stream unavailable for task=%s: %s", task_id, exc)
-        await refund_llm_reservation(db, user_id, LLM_ASK_RESERVE_TOKENS)
+        await refund_llm_reservation(db, user_id, LLM_ASK_RESERVE_TOKENS, day=reserved_day)
         raise HTTPException(
             status_code=503,
             detail=AI_UNAVAILABLE if isinstance(exc, openai.APIError) else AI_NOT_CONFIGURED,
@@ -653,7 +674,7 @@ async def ask_knowledge_stream(
         try:
             with anyio.CancelScope(shield=True):
                 await db.rollback()
-                await refund_llm_reservation(db, user_id, LLM_ASK_RESERVE_TOKENS)
+                await refund_llm_reservation(db, user_id, LLM_ASK_RESERVE_TOKENS, day=reserved_day)
         except Exception:
             logger.exception("knowledge ask stream cancel-refund failed for task=%s", task_id)
         raise
@@ -665,13 +686,13 @@ async def ask_knowledge_stream(
         logger.exception("knowledge ask stream preparation failed for task=%s", task_id)
         try:
             await db.rollback()
-            await refund_llm_reservation(db, user_id, LLM_ASK_RESERVE_TOKENS)
+            await refund_llm_reservation(db, user_id, LLM_ASK_RESERVE_TOKENS, day=reserved_day)
         except Exception:
             logger.exception("knowledge ask stream refund failed for task=%s", task_id)
         raise
 
     return StreamingResponse(
-        _knowledge_sse_stream(assistant, db, stream_ctx, user_id, task_id),
+        _knowledge_sse_stream(assistant, db, stream_ctx, user_id, task_id, reserved_day),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )

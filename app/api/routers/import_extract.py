@@ -2,7 +2,7 @@
 
 import asyncio
 import logging
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Annotated, Any
 
 import anyio
@@ -52,7 +52,9 @@ async def _validate_source_knowledge(
             raise HTTPException(status_code=400, detail="Invalid source_knowledge_id")
 
 
-async def _perform_extraction(db: AsyncSession, user_id: int, text: str) -> tuple[Any, Any, str]:
+async def _perform_extraction(
+    db: AsyncSession, user_id: int, text: str, reserved_day: date | None = None
+) -> tuple[Any, Any, str]:
     """Perform prompt build, connection release, and LLM extraction with error handling."""
     provider_started = False
     try:
@@ -126,18 +128,20 @@ async def _perform_extraction(db: AsyncSession, user_id: int, text: str) -> tupl
             )
             return extraction, record, record.answer
         logger.warning("import extraction not configured for user=%s: %s", user_id, exc)
-        await refund_llm_reservation(db, user_id, LLM_IMPORT_RESERVE_TOKENS)
+        await refund_llm_reservation(db, user_id, LLM_IMPORT_RESERVE_TOKENS, day=reserved_day)
         raise HTTPException(status_code=503, detail=AI_NOT_CONFIGURED) from exc
     except openai.APIError as exc:
         logger.warning("import extraction unavailable for user=%s: %s", user_id, exc)
-        await refund_llm_reservation(db, user_id, LLM_IMPORT_RESERVE_TOKENS)
+        await refund_llm_reservation(db, user_id, LLM_IMPORT_RESERVE_TOKENS, day=reserved_day)
         raise HTTPException(status_code=503, detail=AI_UNAVAILABLE) from exc
     except asyncio.CancelledError:
         try:
             with anyio.CancelScope(shield=True):
                 await db.rollback()
                 if not provider_started:
-                    await refund_llm_reservation(db, user_id, LLM_IMPORT_RESERVE_TOKENS)
+                    await refund_llm_reservation(
+                        db, user_id, LLM_IMPORT_RESERVE_TOKENS, day=reserved_day
+                    )
         except Exception:
             logger.exception("import cancellation cleanup failed for user=%s", user_id)
         raise
@@ -145,7 +149,7 @@ async def _perform_extraction(db: AsyncSession, user_id: int, text: str) -> tupl
         logger.exception("import extraction failed for user=%s", user_id)
         try:
             await db.rollback()
-            await refund_llm_reservation(db, user_id, LLM_IMPORT_RESERVE_TOKENS)
+            await refund_llm_reservation(db, user_id, LLM_IMPORT_RESERVE_TOKENS, day=reserved_day)
         except Exception:
             logger.exception("import reservation refund failed for user=%s", user_id)
         raise
@@ -241,21 +245,23 @@ async def import_extract(
     # a conditional UPDATE that commits before any provider call, so
     # concurrent requests can never oversubscribe the cap.
     try:
-        await reserve_llm_budget(db, user_id, LLM_IMPORT_RESERVE_TOKENS)
+        reserved_day = await reserve_llm_budget(db, user_id, LLM_IMPORT_RESERVE_TOKENS)
     except BudgetExceededError as exc:
         raise HTTPException(
             status_code=429,
             detail="Daily AI usage limit reached. Try again tomorrow.",
         ) from exc
 
-    extraction, record, answer_text = await _perform_extraction(db, user_id, import_in.text)
+    extraction, record, answer_text = await _perform_extraction(
+        db, user_id, import_in.text, reserved_day=reserved_day
+    )
 
     # Reconcile the reservation to actual spend (flush-only); the final
     # commit below persists it. A provider that omits usage reconciles at the
     # reserved amount (conservative, never under-bills — the usage_reported
     # convention from the ask stream, assistant.py).
     actual = record.total_tokens or LLM_IMPORT_RESERVE_TOKENS
-    await reconcile_llm_usage(db, user_id, LLM_IMPORT_RESERVE_TOKENS, actual)
+    await reconcile_llm_usage(db, user_id, LLM_IMPORT_RESERVE_TOKENS, actual, day=reserved_day)
     await create_import_answer(
         db,
         user_id=user_id,

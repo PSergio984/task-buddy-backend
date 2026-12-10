@@ -86,7 +86,7 @@ async def breakdown(
     # a conditional UPDATE that commits before any provider call, so
     # concurrent requests can never oversubscribe the cap.
     try:
-        await reserve_llm_budget(db, user_id, LLM_BREAKDOWN_RESERVE_TOKENS)
+        reserved_day = await reserve_llm_budget(db, user_id, LLM_BREAKDOWN_RESERVE_TOKENS)
     except BudgetExceededError as exc:
         raise HTTPException(
             status_code=429,
@@ -157,7 +157,9 @@ async def breakdown(
             record.answer = json.dumps(mock_proposal.model_dump(mode="json"))
             answer_text = record.answer
             actual = record.total_tokens or LLM_BREAKDOWN_RESERVE_TOKENS
-            await reconcile_llm_usage(db, user_id, LLM_BREAKDOWN_RESERVE_TOKENS, actual)
+            await reconcile_llm_usage(
+                db, user_id, LLM_BREAKDOWN_RESERVE_TOKENS, actual, day=reserved_day
+            )
             await create_breakdown_answer(
                 db,
                 user_id=user_id,
@@ -169,7 +171,7 @@ async def breakdown(
             await db.commit()
             return BreakdownResponse(tasks=mock_proposal.tasks, reason=mock_proposal.reason)
         logger.warning("breakdown unavailable for user=%s: %s", user_id, exc)
-        await refund_llm_reservation(db, user_id, LLM_BREAKDOWN_RESERVE_TOKENS)
+        await refund_llm_reservation(db, user_id, LLM_BREAKDOWN_RESERVE_TOKENS, day=reserved_day)
         raise HTTPException(
             status_code=503,
             detail=AI_UNAVAILABLE if isinstance(exc, openai.APIError) else AI_NOT_CONFIGURED,
@@ -183,7 +185,9 @@ async def breakdown(
             with anyio.CancelScope(shield=True):
                 await db.rollback()
                 if not provider_started:
-                    await refund_llm_reservation(db, user_id, LLM_BREAKDOWN_RESERVE_TOKENS)
+                    await refund_llm_reservation(
+                        db, user_id, LLM_BREAKDOWN_RESERVE_TOKENS, day=reserved_day
+                    )
         except Exception:
             logger.exception("breakdown cancellation cleanup failed for user=%s", user_id)
         raise
@@ -195,7 +199,9 @@ async def breakdown(
         logger.exception("breakdown failed for user=%s", user_id)
         try:
             await db.rollback()
-            await refund_llm_reservation(db, user_id, LLM_BREAKDOWN_RESERVE_TOKENS)
+            await refund_llm_reservation(
+                db, user_id, LLM_BREAKDOWN_RESERVE_TOKENS, day=reserved_day
+            )
         except Exception:
             logger.exception("breakdown reservation refund failed for user=%s", user_id)
         raise
@@ -204,7 +210,7 @@ async def breakdown(
     # commit below persists it. A provider that omits usage reconciles at the
     # reserved amount (conservative, never under-bills).
     actual = record.total_tokens or LLM_BREAKDOWN_RESERVE_TOKENS
-    await reconcile_llm_usage(db, user_id, LLM_BREAKDOWN_RESERVE_TOKENS, actual)
+    await reconcile_llm_usage(db, user_id, LLM_BREAKDOWN_RESERVE_TOKENS, actual, day=reserved_day)
     await create_breakdown_answer(
         db,
         user_id=user_id,

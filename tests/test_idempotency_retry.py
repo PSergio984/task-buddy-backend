@@ -28,6 +28,7 @@ from unittest.mock import patch
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from httpx import Request as HttpxRequest
 from sqlalchemy import func, select
 from starlette.responses import Response
 
@@ -136,11 +137,8 @@ def _lock_calls(fake: FakeRedis) -> list[SetCall]:
 def _cached_finisher_response(payload: dict[str, str]) -> dict[str, Any]:
     """Build a cache payload shaped like the one `_handle_response` stores for
     a successful finisher. `body_hash` must match the hash the middleware
-    computes over the retried request's raw body — httpx sends json= bodies
-    with compact separators, so serialize the same way."""
-    wire_body = json.dumps(
-        payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False
-    ).encode("utf-8")
+    computes over the retried request's raw body."""
+    wire_body = HttpxRequest("POST", "http://test", json=payload).content
     return {
         "status_code": 201,
         "body": json.dumps({"id": 1, "name": payload["name"]}),

@@ -5,7 +5,7 @@ The router (app/api/routers/sync.py) loads rows, calls decide_apply, and
 persists; this module only decides and shapes.
 """
 
-from datetime import datetime
+from datetime import datetime, timezone
 
 from app.schemas.sync import SyncEntity
 
@@ -96,13 +96,25 @@ def decide_apply(client_ts: datetime, server_ts: datetime | None) -> bool:
 
 
 def merge_payload(payload: dict, whitelist: set[str]) -> dict:
-    """Return only whitelisted payload keys.
+    """Return only whitelisted payload keys, coercing wire strings for SQL binds.
 
     Explicit None values pass through so a client can clear a nullable field
     (e.g. due_date: null); non-nullable None was already rejected by
-    validate_payload. Never raises.
+    validate_payload. Valid ISO-8601 ``due_date`` strings are parsed into
+    ``datetime`` objects because asyncpg rejects raw strings for DateTime columns.
     """
-    return {k: v for k, v in payload.items() if k in whitelist}
+    merged: dict = {}
+    for k, v in payload.items():
+        if k not in whitelist:
+            continue
+        if k == "due_date" and isinstance(v, str):
+            dt = datetime.fromisoformat(v.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            merged[k] = dt
+        else:
+            merged[k] = v
+    return merged
 
 
 def _validate_field(entity: SyncEntity, key: str, value: object) -> None:

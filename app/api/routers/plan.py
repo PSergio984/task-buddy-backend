@@ -59,7 +59,7 @@ async def plan(
     # a conditional UPDATE that commits before any provider call, so
     # concurrent requests can never oversubscribe the cap.
     try:
-        await reserve_llm_budget(db, user_id, LLM_PLAN_RESERVE_TOKENS)
+        reserved_day = await reserve_llm_budget(db, user_id, LLM_PLAN_RESERVE_TOKENS)
     except BudgetExceededError as exc:
         raise HTTPException(
             status_code=429,
@@ -79,16 +79,16 @@ async def plan(
         )
     except AssistantNotConfiguredError as exc:
         logger.warning("plan not configured for user=%s: %s", user_id, exc)
-        await refund_llm_reservation(db, user_id, LLM_PLAN_RESERVE_TOKENS)
+        await refund_llm_reservation(db, user_id, LLM_PLAN_RESERVE_TOKENS, day=reserved_day)
         raise HTTPException(status_code=503, detail=AI_NOT_CONFIGURED) from exc
     except openai.APIError as exc:
         logger.warning("plan unavailable for user=%s: %s", user_id, exc)
-        await refund_llm_reservation(db, user_id, LLM_PLAN_RESERVE_TOKENS)
+        await refund_llm_reservation(db, user_id, LLM_PLAN_RESERVE_TOKENS, day=reserved_day)
         raise HTTPException(status_code=503, detail=AI_UNAVAILABLE) from exc
     except RuntimeError as exc:
         # Embedding path raises RuntimeError when the OpenAI key is missing.
         logger.warning("plan not configured (embeddings) user=%s: %s", user_id, exc)
-        await refund_llm_reservation(db, user_id, LLM_PLAN_RESERVE_TOKENS)
+        await refund_llm_reservation(db, user_id, LLM_PLAN_RESERVE_TOKENS, day=reserved_day)
         raise HTTPException(status_code=503, detail=AI_NOT_CONFIGURED) from exc
     except asyncio.CancelledError:
         # Disconnect/shutdown skips `except Exception` entirely. The provider
@@ -109,7 +109,7 @@ async def plan(
         logger.exception("plan failed for user=%s", user_id)
         try:
             await db.rollback()
-            await refund_llm_reservation(db, user_id, LLM_PLAN_RESERVE_TOKENS)
+            await refund_llm_reservation(db, user_id, LLM_PLAN_RESERVE_TOKENS, day=reserved_day)
         except Exception:
             logger.exception("plan reservation refund failed for user=%s", user_id)
         raise
@@ -119,6 +119,6 @@ async def plan(
     # provider so the whole estimate refunds; a provider that omits usage
     # reconciles at the reserved amount (conservative, never under-bills).
     actual = 0 if result.model == "rule" else (result.total_tokens or LLM_PLAN_RESERVE_TOKENS)
-    await reconcile_llm_usage(db, user_id, LLM_PLAN_RESERVE_TOKENS, actual)
+    await reconcile_llm_usage(db, user_id, LLM_PLAN_RESERVE_TOKENS, actual, day=reserved_day)
     await db.commit()
     return result

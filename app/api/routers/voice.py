@@ -3,6 +3,7 @@
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
+from datetime import date
 from typing import Annotated, TypeVar
 
 import anyio
@@ -101,7 +102,9 @@ async def _transcript_or_422(transcript: str, refund: Callable[[], Awaitable[Non
         raise HTTPException(status_code=422, detail=BLANK_TRANSCRIPT_DETAIL)
 
 
-async def _refund_reservation(db: AsyncSession, user_id: int, *, skip: bool = False) -> None:
+async def _refund_reservation(
+    db: AsyncSession, user_id: int, *, skip: bool = False, day: date | None = None
+) -> None:
     """Best-effort refund of the voice reservation.
 
     Rolls back first (a DB-originated failure inside the planner poisons the
@@ -113,7 +116,7 @@ async def _refund_reservation(db: AsyncSession, user_id: int, *, skip: bool = Fa
     try:
         await db.rollback()
         if not skip:
-            await refund_llm_reservation(db, user_id, LLM_VOICE_RESERVE_TOKENS)
+            await refund_llm_reservation(db, user_id, LLM_VOICE_RESERVE_TOKENS, day=day)
     except Exception:
         logger.exception("voice reservation refund failed for user=%s", user_id)
 
@@ -163,7 +166,7 @@ async def voice_plan(
     # STT still bills in Groq's separate ASH/ASD buckets (invisible to the
     # instrumented totals), but the prepaid estimate covers its envelope.
     try:
-        await reserve_llm_budget(db, user_id, LLM_VOICE_RESERVE_TOKENS)
+        reserved_day = await reserve_llm_budget(db, user_id, LLM_VOICE_RESERVE_TOKENS)
     except BudgetExceededError as exc:
         raise HTTPException(
             status_code=429,
@@ -172,7 +175,9 @@ async def voice_plan(
 
     provider_started = False
     try:
-        audio_bytes = await _audio_bytes_or_413(audio, lambda: _refund_reservation(db, user_id))
+        audio_bytes = await _audio_bytes_or_413(
+            audio, lambda: _refund_reservation(db, user_id, day=reserved_day)
+        )
 
         # Release the pooled connection before the seconds-long provider calls
         # (audit #27 pattern, mirrors breakdown router). The reservation
@@ -185,10 +190,12 @@ async def voice_plan(
             "stt",
             user_id,
             lambda: transcribe_audio(audio_bytes, filename),
-            on_provider_error=lambda: _refund_reservation(db, user_id),
+            on_provider_error=lambda: _refund_reservation(db, user_id, day=reserved_day),
         )
 
-        await _transcript_or_422(transcript, lambda: _refund_reservation(db, user_id))
+        await _transcript_or_422(
+            transcript, lambda: _refund_reservation(db, user_id, day=reserved_day)
+        )
 
         # Route the planner through the shared mapper: it normalizes the
         # planner's bare RuntimeError into AssistantNotConfiguredError, and the
@@ -197,7 +204,7 @@ async def voice_plan(
             "plan",
             user_id,
             lambda: _plan_or_503(db, user_id),
-            on_provider_error=lambda: _refund_reservation(db, user_id),
+            on_provider_error=lambda: _refund_reservation(db, user_id, day=reserved_day),
         )
     except HTTPException:
         # The mapped 413/422/503 exits above already refunded their reservation.
@@ -208,14 +215,14 @@ async def voice_plan(
         # flight the tokens are spent server-side — the estimate stands and
         # only the pooled connection needs releasing (under a shield).
         with anyio.CancelScope(shield=True):
-            await _refund_reservation(db, user_id, skip=provider_started)
+            await _refund_reservation(db, user_id, skip=provider_started, day=reserved_day)
         raise
     except Exception:
         # Any other failure after the reserve would leak the prepaid tokens
         # until UTC rollover (phantom 429s) — refund before propagating; the
         # best-effort refund must not mask the original error.
         logger.exception("voice plan failed for user=%s", user_id)
-        await _refund_reservation(db, user_id)
+        await _refund_reservation(db, user_id, day=reserved_day)
         raise
 
     # Persist OUTSIDE the try: a failure here must not refund — the provider
@@ -237,6 +244,6 @@ async def voice_plan(
     # a provider that omits usage reconciles at the reserved amount
     # (conservative, never under-bills).
     actual = 0 if plan.model == "rule" else (plan.total_tokens or LLM_VOICE_RESERVE_TOKENS)
-    await reconcile_llm_usage(db, user_id, LLM_VOICE_RESERVE_TOKENS, actual)
+    await reconcile_llm_usage(db, user_id, LLM_VOICE_RESERVE_TOKENS, actual, day=reserved_day)
     await db.commit()
     return VoicePlanResponse(transcript=transcript, plan=plan)

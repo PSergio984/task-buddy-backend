@@ -51,7 +51,7 @@ class Notification(Base):
         ForeignKey("tbl_users.id", ondelete="CASCADE"), nullable=False
     )
     task_id: Mapped[int | None] = mapped_column(
-        ForeignKey("tbl_tasks.id", ondelete="SET NULL"), nullable=True
+        ForeignKey("tbl_tasks.id", ondelete="SET NULL"), index=True, nullable=True
     )
     type: Mapped[NotificationType] = mapped_column(
         SQLEnum(NotificationType), default=NotificationType.SYSTEM, nullable=False

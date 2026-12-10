@@ -31,6 +31,7 @@ import smtplib
 import ssl
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
+from urllib.parse import urlparse
 
 import httpx
 from pywebpush import WebPushException, webpush
@@ -369,14 +370,28 @@ async def _fetch_tasks_to_process(db, now: datetime) -> list[Task]:
     return list(result.scalars().all())
 
 
-async def _handle_notification_delivery(db, task: Task, window: dict) -> None:
-    """Creates in-app notification and enqueues push/email tasks."""
+def _redacted_endpoint(endpoint: str) -> str:
+    """Keep scheme+host only; push endpoints embed capability secrets."""
+    try:
+        parsed = urlparse(endpoint)
+        host = parsed.hostname
+    except ValueError:
+        return "<redacted>"
+    if parsed.scheme and host:
+        return f"{parsed.scheme}://{host}/..."
+    return "<redacted>"
+
+
+async def _prepare_notification_delivery(
+    db, task: Task, window: dict
+) -> tuple[int, str, str, str, str | None] | None:
+    """Create the in-app notification row and snapshot delivery payload."""
     try:
         title = str(window["title"]).format(title=task.title)
         message = str(window["message"]).format(title=task.title)
     except Exception:
         logger.exception(f"Failed to format notification. Window: {window}, Task: {task.id}")
-        return
+        return None
 
     action_url = f"/tasks/{task.id}"
 
@@ -391,22 +406,19 @@ async def _handle_notification_delivery(db, task: Task, window: dict) -> None:
     )
     db.add(notification)
 
-    # 2. Send Push Notification (await directly — the reminder loop runs in
-    #    the event loop; the sync wrappers' asyncio.run would collide with it).
-    await _send_push_notification_async(task.user_id, title, message, action_url)
-
-    # 3. Send Email Notification
     user_stmt = select(User.email).where(User.id == task.user_id)
     user_email = (await db.execute(user_stmt)).scalar()
-    if user_email:
-        await _send_confirmation_email_async(user_email, title, message, suppress_exceptions=True)
+    return (task.user_id, title, message, action_url, user_email)
 
 
-async def _process_task_notifications(db, task: Task, windows: list[dict]) -> None:
+async def _process_task_notifications(
+    db, task: Task, windows: list[dict]
+) -> list[tuple[int, str, str, str, str | None]]:
     """Processes a single task against all notification windows."""
+    deliveries: list[tuple[int, str, str, str, str | None]] = []
     task_due_date = task.due_date
     if not task_due_date:
-        return
+        return deliveries
 
     # Ensure task.due_date is timezone aware for comparison
     if task_due_date.tzinfo is None:
@@ -424,18 +436,31 @@ async def _process_task_notifications(db, task: Task, windows: list[dict]) -> No
             already_notified = (await db.execute(exists_stmt)).scalar()
 
             if not already_notified:
-                await _handle_notification_delivery(db, task, window)
+                item = await _prepare_notification_delivery(db, task, window)
+                if item is not None:
+                    deliveries.append(item)
+    return deliveries
 
 
 async def _process_reminders_async() -> None:
     now = datetime.now(timezone.utc)
     windows = _get_notification_windows(now)
+    deliveries: list[tuple[int, str, str, str, str | None]] = []
 
     async with AsyncSessionLocal() as db:
         tasks = await _fetch_tasks_to_process(db, now)
         for task in tasks:
-            await _process_task_notifications(db, task, windows)
+            deliveries.extend(await _process_task_notifications(db, task, windows))
         await db.commit()
+
+    # Dispatch external push/email I/O only after the DB session closes and
+    # Notification dedup rows are committed (prevents pool exhaustion & dupes).
+    for user_id, title, message, action_url, user_email in deliveries:
+        await _send_push_notification_async(user_id, title, message, action_url)
+        if user_email:
+            await _send_confirmation_email_async(
+                user_email, title, message, suppress_exceptions=True
+            )
 
 
 def send_push_notification(
@@ -492,12 +517,19 @@ async def _send_push_notification_async(
             )
         except WebPushException as ex:
             if ex.response is not None and ex.response.status_code == 410:
-                logger.info("Push subscription expired for endpoint %s; deleting", endpoint)
+                logger.info(
+                    "Push subscription expired for endpoint %s; deleting",
+                    _redacted_endpoint(endpoint),
+                )
                 dead_endpoints.append(endpoint)
             else:
-                logger.exception("Failed to send push notification to %s", endpoint)
+                logger.exception(
+                    "Failed to send push notification to %s", _redacted_endpoint(endpoint)
+                )
         except Exception:
-            logger.exception("Unexpected error sending push notification to %s", endpoint)
+            logger.exception(
+                "Unexpected error sending push notification to %s", _redacted_endpoint(endpoint)
+            )
 
     if dead_endpoints:
         # 410 cleanup runs on a second short session — the send loop above
