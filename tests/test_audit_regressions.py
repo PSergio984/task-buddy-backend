@@ -485,3 +485,4 @@ def test_openai_clients_disable_retries(mocker: Any) -> None:
     assert embeddings._openai_client().max_retries == 0
     assert embeddings._jina_client().max_retries == 0
     assert voice._stt_client().max_retries == 0
+    voice._stt_client.cache_clear()
