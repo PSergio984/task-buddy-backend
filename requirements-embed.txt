@@ -78,7 +78,7 @@ deprecated==1.3.1
     # via limits
 fastapi==0.162.0
     # via task-buddy-backend (pyproject.toml)
-filelock==4.2.4
+filelock==4.7.0
     # via
     #   huggingface-hub
     #   torch
@@ -99,7 +99,7 @@ h11==0.16.0
     #   httpcore
     #   httpcore2
     #   uvicorn
-hf-xet==1.7.0
+hf-xet==1.8.2
     # via huggingface-hub
 http-ece==1.2.1
     # via pywebpush
@@ -115,8 +115,9 @@ httpx2==2.16.0
     # via
     #   huggingface-hub
     #   openai
-huggingface-hub==2.3.0
+huggingface-hub==2.9.0
     # via
+    #   kernels
     #   sentence-transformers
     #   tokenizers
     #   transformers
@@ -135,6 +136,8 @@ joblib==1.6.0
     # via
     #   nltk
     #   scikit-learn
+kernels==0.19.3
+    # via transformers
 limits==5.8.0
     # via slowapi
 logfury==1.0.1
@@ -220,6 +223,7 @@ opentelemetry-util-http==0.66b2
 packaging==26.3
     # via
     #   huggingface-hub
+    #   kernels
     #   limits
     #   opentelemetry-instrumentation
     #   transformers
@@ -272,6 +276,7 @@ pywebpush==2.5.0
 pyyaml==6.0.3
     # via
     #   huggingface-hub
+    #   kernels
     #   transformers
     #   uvicorn
 redis==8.1.0
@@ -325,6 +330,8 @@ tokenizers==0.23.3
     # via
     #   sentence-transformers
     #   transformers
+tomlkit==0.15.3
+    # via kernels
 torch==2.14.1
     # via sentence-transformers
 tqdm==4.70.1
@@ -333,7 +340,7 @@ tqdm==4.70.1
     #   nltk
     #   sentence-transformers
     #   transformers
-transformers==5.21.0
+transformers==5.27.1
     # via sentence-transformers
 truststore==0.10.5
     # via
@@ -371,6 +378,8 @@ typing-inspection==0.4.4
     #   fastapi
     #   pydantic
     #   pydantic-settings
+tzdata==2026.6
+    # via task-buddy-backend (pyproject.toml)
 urllib3==2.8.0
     # via
     #   requests
