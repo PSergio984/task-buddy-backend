@@ -87,7 +87,8 @@ def get_embedder() -> object:
         try:
             from sentence_transformers import SentenceTransformer
 
-            _EMBEDDER = SentenceTransformer(EMBEDDING_MODEL)
+            # transformers>=5.25.0 defaults use_kernels=True (downloads Hub kernels on GPU).
+            _EMBEDDER = SentenceTransformer(EMBEDDING_MODEL, model_kwargs={"use_kernels": False})
         except Exception as exc:  # pragma: no cover - model-load failure path
             raise RuntimeError("embedder failed to load") from exc
     return _EMBEDDER
